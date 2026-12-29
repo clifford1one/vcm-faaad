@@ -1,12 +1,70 @@
+/* ════════════════════════════════════════════════════════════════════════
+ * script.js — Lógica del lado del navegador (frontend)
+ * ════════════════════════════════════════════════════════════════════════
+ *
+ * FLUJO GENERAL
+ *   1. Al cargar la página se llama addCard() (última línea del archivo):
+ *      crea la primera "tarjeta" (= una solicitud) dentro de #projectsContainer.
+ *   2. El usuario elige el "Tipo de solicitud" en un <select>; según el valor
+ *      se muestra la sección correspondiente (las demás quedan ocultas).
+ *   3. Puede agregar más tarjetas con "Agregar otra solicitud" (addCard).
+ *   4. Al enviar (submit): validateForm() → por cada tarjeta buildPayload()
+ *      + archivos en base64 → google.script.run.enviarProyecto(payload)
+ *      (función que vive en code.gs). Se envían UNA A UNA (submitCards).
+ *   5. Si todo salió bien: pantalla de confirmación + resetForm().
+ *
+ * CONVENCIÓN DE IDs (clave para entender todo el archivo)
+ *   Cada campo de una tarjeta tiene id = <nombreCampo> + '-' + <idTarjeta>
+ *   ej: 'tituloExtension2-0', 'tituloExtension2-1', ...
+ *   - El mensaje de error de ese campo:  'err-' + id   (ej 'err-tituloExtension2-0')
+ *   - Radios / checkboxes usan el mismo string en el atributo name=""
+ *   - El sufijo del nombre indica a qué tipo pertenece:
+ *       ...Extension2  → Iniciativas de extensión
+ *       ...Externa2    → Participación externa
+ *       ...Investigacion2 → Investigación
+ *       ...Vcm         → Registro VcM
+ *       ...Publicacion / ...ExtPub → Publicación de proyectos
+ *   - Los que no tienen "2" (Extension, Externa, Investigacion) son la versión
+ *     ANTIGUA, ya no aparece en el <select> pero quedó código muerto de ella.
+ *
+ * QUÉ PUEDES REUTILIZAR TAL CUAL EN OTRO FORMULARIO
+ *   - Sistema de tarjetas múltiples: addCard / removeCard / updateCardUI
+ *   - Calendarios flatpickr en español (dentro de addCard)
+ *   - Drop zones de archivos con preview: wireDropZone / handleFiles / updateCounter
+ *   - Conversión a base64 para mandar archivos a Apps Script: toBase64 / obtenerArchivosDeTarjeta
+ *   - Validación con resumen de errores: validateForm (adaptar lista de campos),
+ *     showFieldError / hideFieldError / showErrorSummary / clearErrors
+ *   - Lectores de valores: cval (texto/select), getRadio (radio), getChecked (checkbox → array)
+ *   - Envío secuencial a Apps Script con modo "local" de prueba: submitCards
+ *   - UI: setLoading (spinner del botón), showStatus, autoExpand (textarea crece sola)
+ *
+ * PATRONES HTML QUE USA (ver buildCardHTML para ejemplos):
+ *   .field + <label> + input + <p class="field-error">   → campo normal
+ *   .field-row                                         → 2 campos lado a lado
+ *   .radio-chips > label.radio-chip > input[type=radio] → opción única (Sí/No, etc.)
+ *   .tags-grid  > label.tag-chip   > input[type=checkbox] → opción múltiple
+ *   .drop-zone + input.file-input-hidden + .drop-counter + .preview-grid → subir archivos
+ *   input.datepicker (fecha+hora) / input.datepicker-fecha (solo fecha) → flatpickr
+ *   <span class="req">*</span>                         → asterisco de obligatorio (solo visual;
+ *                                                        lo obligatorio de verdad se define en validateForm)
+ * ════════════════════════════════════════════════════════════════════════ */
 
+// ── Estado global ────────────────────────────────────────────
+// cardOrder: ids de las tarjetas visibles, en orden (ej [0, 2, 3] si se borró la 1)
+// nextCardId: contador que nunca se reinicia, para que cada tarjeta tenga id único
 var cardOrder = [];
 var nextCardId = 0;
 
+// (no se usan actualmente; restos de la barra de pasos móvil)
 var STEP_LABELS = ['Autor', 'Solicitud', 'Enviar'];
 var isTouchDevice = ('ontouchstart' in window) || (navigator.maxTouchPoints > 0);
 
 // ── HTML de cada tarjeta ─────────────────────────────────────
-// esta funcion se encarga de mostrar las preugntas al usuario.
+// Devuelve un STRING con todo el HTML de una tarjeta (todas las secciones de
+// todos los tipos, ocultas con display:none). wireCard() luego muestra la que
+// corresponde según el <select id="tipoSolicitud-ID">.
+// Para un formulario nuevo: reemplaza las secciones por tus propias preguntas,
+// manteniendo la convención  id="campo-' + id + '"  y  id="err-campo-' + id + '".
 function buildCardHTML(id) {
     return (
         '<div class="project-card-header">' +
@@ -986,6 +1044,9 @@ function buildCardHTML(id) {
 
 
 // ── Agregar / eliminar tarjetas ──────────────────────────────
+// addCard: crea un <div id="card-N" class="project-card">, le mete el HTML,
+// conecta sus eventos (wireCard) y activa los calendarios dentro de ella.
+// REUTILIZABLE: sirve igual para cualquier formulario "repetible".
 function addCard() {
     var id = nextCardId++;
     cardOrder.push(id);
@@ -1051,6 +1112,7 @@ function addCard() {
     updateCardUI();
 }
 
+// removeCard: saca la tarjeta del DOM y de cardOrder, y renumera.
 function removeCard(id) {
     cardOrder = cardOrder.filter(function (x) { return x !== id; });
     var el = document.getElementById('card-' + id);
@@ -1058,6 +1120,8 @@ function removeCard(id) {
     updateCardUI();
 }
 
+// updateCardUI: renumera "Solicitud 1, 2, 3…", muestra el botón "Eliminar"
+// solo si hay más de una tarjeta, y pone el texto del botón en singular/plural.
 function updateCardUI() {
     cardOrder.forEach(function (id, index) {
         var numEl = document.querySelector('#card-' + id + ' .card-number');
@@ -1071,6 +1135,24 @@ function updateCardUI() {
 }
 
 // ── Conectar eventos ─────────────────────────────────────────
+// wireCard: todos los listeners de UNA tarjeta. Casi todo es el mismo patrón
+// de "lógica condicional" (mostrar un bloque según una respuesta):
+//
+//   card.querySelectorAll('input[name="PREGUNTA-' + id + '"]').forEach(function (radio) {
+//       radio.addEventListener('change', function () {
+//           document.getElementById('BLOQUE-' + id).style.display = this.value === 'Sí' ? 'block' : 'none';
+//       });
+//   });
+//
+// y para un <select> con opción "Otro" que abre un input libre:
+//
+//   document.getElementById('SELECT-' + id).addEventListener('change', function () {
+//       document.getElementById('OTRO_WRAP-' + id).style.display = this.value === 'Otro' ? 'block' : 'none';
+//   });
+//
+// OJO: hay listeners duplicados (el 'change' de tipoSolicitud está 2 veces y el
+// de apoyoGraficoExtPub también). No rompe nada visible, pero al copiar quédate
+// solo con uno de cada uno.
 function wireCard(id) {
     var card = document.getElementById('card-' + id);
     var tipoSolicitud = document.getElementById('tipoSolicitud-' + id);
@@ -1107,6 +1189,9 @@ function wireCard(id) {
 
     });
 
+    // (versión "completa" del listener anterior): además de mostrar la sección,
+    // pone el texto explicativo y el "· Permite: …" debajo del select.
+    // Para otro formulario: cambia las llaves/textos de `descripciones` y `destacados`.
     tipoSolicitud.addEventListener('change', function () {
         var val = this.value;
         document.getElementById('solicitud-extension2-' + id).style.display = val === 'extension2' ? 'block' : 'none';
@@ -1265,6 +1350,8 @@ function wireCard(id) {
     });
 
     // ── Drop zones: registros ─────────────────────────────────
+    // wireDropZone(idZona, idInputFile, idContador, idPreview) — los 4 ids
+    // deben existir en el HTML (si no existen, la función no hace nada).
     wireDropZone('dropRegistroExtension-' + id, 'fileRegistroExtension-' + id, 'cntRegistroExtension-' + id, 'prevRegistroExtension-' + id);
     wireDropZone('dropRegistroExterna-' + id, 'fileRegistroExterna-' + id, 'cntRegistroExterna-' + id, 'prevRegistroExterna-' + id);
     wireDropZone('dropRegistroInvestigacion-' + id, 'fileRegistroInvestigacion-' + id, 'cntRegistroInvestigacion-' + id, 'prevRegistroInvestigacion-' + id);
@@ -1319,7 +1406,9 @@ function wireCard(id) {
         }
     });
 
-    // Limpiar errores inline al corregir
+    // Limpiar errores inline al corregir: cuando el usuario escribe en un campo
+    // que estaba en rojo, se le quita el error. Agrega aquí los nombres de campo
+    // obligatorios de tu formulario para que tengan este comportamiento.
     var requiredFields = ['tipoSolicitud'];
     requiredFields.forEach(function (fid) {
         var el = document.getElementById(fid + '-' + id);
@@ -1369,7 +1458,10 @@ card.querySelectorAll('textarea').forEach(function (ta) {
 });
 }
 
-// Wire apoyo gráfico drop zones (called lazily when panel opens)
+// ── Drop zones (subida de archivos) ──────────────────────────
+// Las de "apoyo gráfico" se conectan recién cuando el usuario responde "Sí"
+// (el panel estaba oculto). wiredApoyo / wiredApoyo2 recuerdan qué tarjetas
+// ya se conectaron para no agregar los listeners dos veces.
 var wiredApoyo = {};
 function wireDropZonesApoyo(id) {
     if (wiredApoyo[id]) return;
@@ -1395,7 +1487,17 @@ function wireDropZonesApoyo2(id) {
     slots.forEach(function (s) { wireDropZone(s[0], s[1], s[2], s[3]); });
 }
 
-// Generic drop zone wiring
+// wireDropZone — GENÉRICA, REUTILIZABLE.
+// Hace que un div funcione como zona de subida: clic / Enter / espacio abre el
+// selector de archivos, y también acepta arrastrar y soltar. Los archivos
+// pasan a handleFiles(). HTML mínimo necesario:
+//   <div class="drop-zone" id="dropX-0" tabindex="0">
+//     <strong>Arrastra o haz clic</strong>
+//     <input type="file" class="file-input-hidden" id="fileX-0" multiple accept="image/*">
+//     <span class="drop-counter" id="cntX-0"></span>
+//   </div>
+//   <div class="preview-grid" id="prevX-0"></div>
+// OJO: si se llama 2 veces con los mismos ids, los listeners se duplican.
 function wireDropZone(dropId, fileId, cntId, prevId) {
     var drop = document.getElementById(dropId);
     var inp = document.getElementById(fileId);
@@ -1452,6 +1554,11 @@ function wireDropZone(dropId, fileId, cntId, prevId) {
 //   updateCounter(cntId, prevId);
 // }
 
+// handleFiles — por cada archivo crea una miniatura (.preview-item) con botón ×
+// y GUARDA el File en item.file. Así no hay un array aparte: al enviar,
+// obtenerArchivosDeTarjeta() recorre los .preview-item de la tarjeta y lee .file.
+// OJO: solo acepta imágenes y PDF (línea del `return`); un .ai o .eps se ignora
+// en silencio aunque el accept="" del input lo permita.
 function handleFiles(files, cntId, prevId) {
     var cnt = document.getElementById(cntId);
     var prev = document.getElementById(prevId);
@@ -1490,6 +1597,7 @@ function handleFiles(files, cntId, prevId) {
 }
 
 
+// updateCounter — actualiza el texto "3 archivos" de la drop zone.
 function updateCounter(cntId, prevId) {
     var cnt = document.getElementById(cntId);
     var prev = document.getElementById(prevId);
@@ -1500,6 +1608,17 @@ function updateCounter(cntId, prevId) {
 
 // ── Validación ───────────────────────────────────────────────
 // esta funcion se encarga de revisar qeu estén rellenos los campos obligatorios, solo se deben agregar los campos obligatorios
+//
+// Cómo funciona:
+//   - authorFields: campos fijos (fuera de las tarjetas), se buscan por id directo.
+//   - Por cada tarjeta arma una lista cardFields { fid, label } según el tipo.
+//     fid = nombre del campo SIN el '-id'; label = texto que sale en el resumen.
+//   - Si el elemento es un .radio-chips revisa que haya un radio marcado;
+//     si no, revisa que .value no esté vacío (input, select, textarea).
+//   - Para checkboxes (mínimo 1 marcado) hay un caso especial: ver 'mencionPublicacion'.
+//   - Devuelve true/false y si falla muestra el resumen arriba del formulario.
+// Para tu formulario: cambia authorFields y los bloques `if (tipo === ...)`.
+// Los bloques 'extension', 'externa', 'investigacion' (sin 2) son código muerto.
 function validateForm() {
     clearErrors();
     var ok = true;
@@ -1656,6 +1775,11 @@ function validateForm() {
     return ok;
 }
 
+// ── Helpers de errores (REUTILIZABLES) ───────────────────────
+// showFieldError('x-0') muestra <p id="err-x-0">; hideFieldError lo oculta.
+// showErrorSummary(lista) pinta en #error-summary una lista de links a los
+// campos con error, hace scroll y enfoca el primero.
+// clearErrors() quita todas las marcas rojas.
 function showFieldError(fieldId) {
     var errEl = document.getElementById('err-' + fieldId);
     if (errEl) errEl.style.display = 'block';
@@ -1696,6 +1820,9 @@ function clearErrors() {
 }
 
 // Helper para convertir archivo a Base64
+// google.script.run no puede mandar objetos File, así que se convierten a texto
+// base64. En code.gs se decodifican con Utilities.base64Decode y se crea el blob.
+// Límite práctico: archivos muy grandes (~decenas de MB en total) pueden fallar.
 const toBase64 = file => new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.readAsDataURL(file);
@@ -1703,6 +1830,8 @@ const toBase64 = file => new Promise((resolve, reject) => {
     reader.onerror = error => reject(error);
 });
 
+// Junta TODOS los archivos de la tarjeta (de todas sus drop zones) en un array
+// [{ name, type, base64 }] que viaja como payload.archivos.
 async function obtenerArchivosDeTarjeta(id) {
     const archivos = [];
     const items = document.querySelectorAll(`#card-${id} .preview-item`);
@@ -1726,6 +1855,8 @@ async function obtenerArchivosDeTarjeta(id) {
 }
 
 // ── Envío ────────────────────────────────────────────────────
+// Submit del form: valida, guarda los títulos (para la pantalla de
+// confirmación, porque después el form se resetea) y arranca submitCards.
 document.getElementById('projectForm').addEventListener('submit', function (e) {
     e.preventDefault();
     if (!validateForm()) return;
@@ -1752,6 +1883,14 @@ document.getElementById('projectForm').addEventListener('submit', function (e) {
     submitCards(0, [], capturedNames, capturedEmail);
 });
 
+// submitCards — envía las tarjetas UNA POR UNA de forma recursiva
+// (index 0, luego 1, …) y acumula las respuestas en `results`.
+// Cuando ya no quedan: si todas salieron bien → confirmación; si no → mensaje de error.
+//
+// google.script.run.withSuccessHandler(fn).withFailureHandler(fn).enviarProyecto(payload)
+//   = llamar a la función enviarProyecto() de code.gs. Solo existe cuando la
+//   página está servida por Apps Script. Si abres el index.html local (sin
+//   `google`), entra al `else` y SIMULA un envío exitoso → útil para probar el diseño.
 async function submitCards(index, results, projectNames, authorEmail) {
     if (index >= cardOrder.length) {
         setLoading(false);
@@ -1798,6 +1937,11 @@ async function submitCards(index, results, projectNames, authorEmail) {
 }
 
 // esta funcion se encarga de establecer la ocnexión entre el script.js y el code.gs
+//
+// Arma el objeto plano que recibe enviarProyecto(payload) en code.gs.
+// Las llaves del payload (payload.tituloExtension2, etc.) son las que code.gs
+// lee después — si cambias un nombre aquí, cámbialo también allá.
+// Patrón "Otro": si el select dice 'Otro', se guarda lo escrito en el input libre.
 function buildPayload(id) {
     var tipo = cval(id, 'tipoSolicitud');
     var payload = {
@@ -1997,6 +2141,11 @@ function buildPayload(id) {
     return payload;
 }
 
+// ── Lectores de valores (REUTILIZABLES) ──────────────────────
+// cval(id, 'campo')      → texto de input/select/textarea id="campo-id" (con trim, '' si no existe)
+// getRadio(id, 'campo')  → value del radio marcado con name="campo-id" ('' si ninguno)
+// getChecked(id,'campo') → array con los value de los checkbox marcados
+// autoExpand(textarea)   → ajusta el alto de la textarea a su contenido
 function cval(id, field) {
     var el = document.getElementById(field + '-' + id);
     return el && typeof el.value === 'string' ? el.value.trim() : '';
@@ -2015,6 +2164,7 @@ function autoExpand(el) {
 }
 
 // ── Confirmación ─────────────────────────────────────────────
+// Oculta el form y muestra #confirmacion con el email y la lista de títulos.
 function showConfirmacion(email, nombres) {
     document.getElementById('projectForm').style.display = 'none';
     var confirmEl = document.getElementById('confirmacion');
@@ -2034,6 +2184,8 @@ function volverAlFormulario() {
 }
 
 // ── Reset ────────────────────────────────────────────────────
+// Borra autor, elimina todas las tarjetas y crea una nueva vacía.
+// (Más simple que limpiar campo por campo.)
 function resetForm() {
     document.getElementById('nombreResponsable').value = '';
     document.getElementById('emailResponsable').value = '';
@@ -2067,6 +2219,8 @@ document.getElementById('btnVolverFormulario').addEventListener('click', volverA
 });
 
 // ── UI helpers ───────────────────────────────────────────────
+// setLoading(true/false): deshabilita botones y muestra el spinner mientras se envía.
+// showStatus(msg, 'error'|'success') / hideStatus(): mensaje bajo el formulario (#statusMsg).
 function setLoading(on) {
     document.getElementById('submitBtn').disabled = on;
     document.getElementById('clearBtn').disabled = on;
@@ -2091,6 +2245,9 @@ function isMobile() {
 }
 
 // ── Paginación móvil ──────────────────────────────────────────
+// Muestra solo un .mob-page[data-page=N] a la vez. Hoy no hay botones que la
+// llamen (la nav móvil está comentada en index.html), y en desktop el CSS
+// muestra todas las páginas igual.
 var currentMobPage = 0;
 
 function goToMobPage(pageIdx) {
@@ -2107,4 +2264,5 @@ function goToMobPage(pageIdx) {
     window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
+// ── Arranque: crear la primera tarjeta al cargar la página ──
 addCard();

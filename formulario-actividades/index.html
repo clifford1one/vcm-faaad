@@ -1,4 +1,30 @@
 <!DOCTYPE html>
+<!--
+  ════════════════════════════════════════════════════════════════════
+  index.html — Estructura de la página
+  ════════════════════════════════════════════════════════════════════
+  Esta página es casi un "esqueleto": las preguntas de cada solicitud NO
+  están aquí, se generan con JavaScript (buildCardHTML en script.js) dentro
+  de <div id="projectsContainer">.
+
+  Estructura:
+    nav#topBar          → barra superior con logo y links (reutilizable tal cual)
+    .page-header        → título y bajada
+    .aviso-previo       → caja de aviso con ícono (Material Symbols "error")
+    form#projectForm
+      #error-summary    → aquí script.js pinta la lista de campos con error
+      .form-card
+        .mob-page[0]    → datos fijos del autor (nombre, email)
+        .mob-page[1]    → tarjetas dinámicas + botón "Agregar otra solicitud"
+        .mob-page[2]    → botones Limpiar / Enviar (con spinner)
+      #statusMsg        → mensajes de estado / error del envío
+    #confirmacion       → pantalla que reemplaza al form tras enviar
+
+  Dependencias externas: flatpickr (calendario) y Google Material Symbols (ícono).
+  Para un formulario nuevo: cambia textos del header/aviso/confirmación y
+  los campos de la página 0; las preguntas van en script.js.
+  ════════════════════════════════════════════════════════════════════
+-->
 <html lang="es">
 
 <head>
@@ -84,6 +110,7 @@
                 <!-- ── Página 1: Solicitud ── -->
                 <div class="mob-page" data-page="1">
                     <!-- Tarjetas dinámicas -->
+                    <!-- (nota: este div tiene 2 atributos id; el navegador usa solo el primero) -->
                     <div id="projectsContainer" id="anchorProyecto"></div>
 
                     <!-- Agregar proyecto -->

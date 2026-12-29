@@ -1,3 +1,34 @@
+/* ════════════════════════════════════════════════════════════════════════
+ * code.gs — Backend en Google Apps Script
+ * ════════════════════════════════════════════════════════════════════════
+ *
+ * Este archivo corre en los servidores de Google, NO en el navegador.
+ * Tiene 2 funciones:
+ *   - doGet(): sirve la página (index.html) cuando alguien abre la URL de la Web App.
+ *   - enviarProyecto(payload): la llama script.js con google.script.run, una vez
+ *     por cada tarjeta/solicitud. Hace, en este orden:
+ *       1. Crea una carpeta en Drive "AAAA-MM-DD-Título" (dentro de una subcarpeta por tipo)
+ *       2. Sube ahí los archivos (vienen en base64 en payload.archivos)
+ *       3. Arma la fila y la agrega (appendRow) a la planilla que corresponde
+ *       4. Manda mails: al coordinador del tipo (destinatario leído de la hoja
+ *          "Destinatarios", fila 4) y una confirmación a quien llenó el form
+ *       5. Devuelve { exito: true/false, mensaje } → lo recibe submitCards() en script.js
+ *
+ * PARA REUTILIZAR EN OTRO FORMULARIO
+ *   - Cambia los IDs de abajo (el ID es el pedazo largo de la URL de la planilla
+ *     o carpeta: docs.google.com/spreadsheets/d/<ESTE_ID>/edit).
+ *   - Lo esencial que puedes copiar: doGet, la creación de carpeta + subida de
+ *     archivos (pasos 2 y 3), appendRow, MailApp.sendEmail y el try/catch final.
+ *   - Patrón de mail que solo muestra campos con valor:
+ *       (payload.x ? '<p><strong>X:</strong> ' + payload.x + '</p>' : '')
+ *   - Los checkbox llegan como array → se guardan con .join(', ')
+ *
+ * NOTA sobre "index": en Apps Script los archivos no tienen extensión; para
+ *   que doGet funcione, el HTML/CSS/JS deben estar dentro del proyecto de Apps
+ *   Script (ver README.md para cómo se publica).
+ * ════════════════════════════════════════════════════════════════════════ */
+
+// ── Configuración: planillas, hojas y carpetas ──
 // spreadsheet oficial
 var SPREADSHEET_ID = '1zuFTho0-2zNFo2zzrFC3w_5hehucmAgJzHeWb1y6uRU';
 var SHEET_GENERAL = 'Respuestas de Formulario 1';
@@ -17,6 +48,8 @@ var DRIVE_FOLDER_ID = '1Qd9rSijCviNjZU6j7IeekKv-L56TWTm5'; // imagenes (solicitu
 var DRIVE_FOLDER_ID_PUBLICACION = '1_QqPOgXPq5u2xjR3NdJql7as17hcLyFj'; // imagenes (publicacion-proyectos)
 var DRIVE_FOLDER_ID_VCM = '1fuYLDH2Vhsix5i0fEAMFzLydDd6E-Y_b'; // imagenes (vcm)
 
+// Sirve la página. setXFrameOptionsMode(ALLOWALL) permite incrustarla en un
+// <iframe> de otro sitio (ej. la web de la facultad).
 function doGet() {
   return HtmlService
     .createHtmlOutputFromFile('index')
@@ -25,6 +58,9 @@ function doGet() {
     .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
 }
 
+// Recibe UNA solicitud (payload = objeto armado por buildPayload() en script.js).
+// Todo va dentro de try/catch: si algo falla, el form muestra el mensaje de error
+// en vez de quedarse colgado.
 function enviarProyecto(payload) {
   try {
     var ss = SpreadsheetApp.openById(SPREADSHEET_ID);
@@ -89,6 +125,10 @@ function enviarProyecto(payload) {
     }
 
     // 4. Mapear los datos al Excel (Fila de 92 columnas)
+    // row[N] = columna N de la planilla (0 = A, 1 = B, …). Se crea un array vacío
+    // de 92 y se rellenan solo las columnas del tipo enviado, porque la planilla
+    // general tiene columnas para TODOS los tipos lado a lado.
+    // OJO: 'vcm' reutiliza este mismo array pero con otro orden (va a otra planilla).
     var row = new Array(92).fill("");
     row[0] = "Pendiente";
     row[1] = timestamp;
@@ -188,6 +228,14 @@ function enviarProyecto(payload) {
 
     row[90] = payload.nombreResponsable;
 
+    // 5. Guardar + mandar mails. Hay 3 caminos según el tipo:
+    //    a) 'vcm'         → planilla VcM + mail fijo a 2 personas
+    //    b) 'publicacion' → planilla de Proyectos + mail a comunicaciones
+    //                       (+ si marcó "también es extensión", fila extra en general y en VcM)
+    //    c) el resto      → planilla general (+ copia en VcM si es extensión)
+    //                       + mail al destinatario de la hoja "Destinatarios"
+    // getFilter().remove(): si la hoja tiene un filtro activo, appendRow puede
+    // fallar o quedar mal ubicado; por eso se quita antes de agregar la fila.
     if (payload.tipoSolicitud === 'vcm') {
       var ssVcm = SpreadsheetApp.openById(SPREADSHEET_ID_VCM);
       var sheetVcm = ssVcm.getSheetByName('Registro-VcM');
@@ -402,6 +450,9 @@ function enviarProyecto(payload) {
       }
 
       // Buscar destinatario según tipo de solicitud
+      // La hoja "Destinatarios" tiene en la fila 4 los correos: B = extensión,
+      // C = externa, F = investigación. Así se cambia quién recibe el aviso SIN
+      // tocar código (útil para copiar: deja los correos en la planilla).
       var sheetDestinatarios = ss.getSheetByName('Destinatarios');
       if (sheetDestinatarios) {
         var columnaTipo = '';
@@ -496,6 +547,7 @@ function enviarProyecto(payload) {
       }
     }
 
+    // 6. Mail de confirmación a la persona que llenó el formulario (todos los tipos).
     MailApp.sendEmail({
       to: payload.emailResponsable,
       subject: '[FaAAD Diseño] Hemos recibido tu solicitud',
