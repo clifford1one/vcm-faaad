@@ -48,7 +48,8 @@ function guardarCuentaAnual(datos) {
       datos.secciones[seccion].forEach(function (item) {
         // Si trae archivos: subirlos a una carpeta y guardar solo el link
         if (item._archivos) {
-          item.fotos = subirArchivos(item._archivos, datos.anio + ' - ' + datos.nombre + ' - ' + (item.nombre_premio || seccion));
+          var col = seccion === 'Publicaciones' ? 'archivo' : 'fotos';
+          item[col] = subirArchivos(item._archivos, datos.anio + ' - ' + datos.nombre + ' - ' + (item.nombre_premio || item.titulo || seccion));
           delete item._archivos;
         }
         agregarFila(ss, seccion, Object.assign({}, base, item));
